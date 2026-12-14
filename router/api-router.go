@@ -23,6 +23,8 @@ func SetApiRouter(router *gin.Engine) {
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
 	anonymousRequestBodyLimit := middleware.AnonymousRequestBodyLimit()
 	{
+		apiRouter.Match([]string{http.MethodPost, http.MethodGet, http.MethodDelete}, "/mcp",
+			middleware.DisableCache(), middleware.MCPRequest, middleware.UserAuth(), controller.NewMCPHandler())
 		apiRouter.GET("/setup", controller.GetSetup)
 		apiRouter.POST("/setup", anonymousRequestBodyLimit, controller.PostSetup)
 		apiRouter.GET("/status", controller.GetStatus)

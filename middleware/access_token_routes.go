@@ -42,6 +42,11 @@ func accessTokenScopeRule(scope string) accessTokenRouteRule {
 // DeclareAccessTokenPermissionRoute when they are registered.
 var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// router/api-router.go: top level
+	// Stateless MCP only accepts scoped PATs. The server exposes and dispatches
+	// a separate set of read tools per grant. GET and DELETE return 405.
+	"POST /api/mcp":                       accessTokenAnyRule,
+	"GET /api/mcp":                        accessTokenAnyRule,
+	"DELETE /api/mcp":                     accessTokenAnyRule,
 	"GET /api/models":                     accessTokenScopeRule("profile:read"),
 	"GET /api/status/test":                accessTokenScopeRule("log:read"),
 	"GET /api/pricing":                    accessTokenAnyRule,

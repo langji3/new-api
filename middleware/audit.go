@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"net/http"
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
@@ -315,5 +316,17 @@ func finishAccessTokenAudit(c *gin.Context) {
 	}
 	audit.entry.Status = audit.writer.Status()
 	audit.entry.Success = auditResponseSuccess(audit.entry.Status, audit.writer.body.Bytes())
+	// JSON-RPC errors and failed tools can both use HTTP 200.
+	if c.FullPath() == "/api/mcp" && audit.entry.Status == http.StatusOK {
+		var reply struct {
+			Result *struct {
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		audit.entry.Success = common.Unmarshal(audit.writer.body.Bytes(), &reply) == nil && reply.Result != nil && !reply.Result.IsError
+		if !audit.entry.Success {
+			setAccessTokenAuditParam(c, "failure_reason", "mcp_request_failed")
+		}
+	}
 	model.RecordAuditLog(c, audit.entry)
 }

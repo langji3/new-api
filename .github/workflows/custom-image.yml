@@ -30,6 +30,8 @@ jobs:
           go-version-file: go.mod
       - name: Test WebSocket responses
         run: go test ./controller -run '^TestResponsesWebSocket' -count=1 -timeout=8m
+      - name: Test MCP permissions, reports and subscription confirmations
+        run: go test ./router -run '^TestMCP' -count=1 -timeout=3m
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - name: Set version and cross-compile on the runner
