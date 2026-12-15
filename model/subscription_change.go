@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -19,14 +20,15 @@ type SubscriptionAction struct {
 	SubscriptionID   int    `json:"subscription_id,omitempty"`
 	NewPlanID        int    `json:"new_plan_id,omitempty"`
 	AdvanceResetTime bool   `json:"advance_reset_time,omitempty" jsonschema:"Only for reset. False preserves the original renewal schedule."`
+	OnlyIfDepleted   bool   `json:"only_if_depleted,omitempty"`
 }
 
 var (
 	ErrSelectUser            = errors.New("Select an exact account by user ID.")
 	ErrSelectPlan            = errors.New("Select a unique plan by plan ID.")
-	ErrSelectSubscription    = errors.New("Select one matching subscription by subscription ID.")
 	ErrSubscriptionTarget    = errors.New("Check the user, plan and exact subscription ID. The selected action is unavailable.")
 	ErrSubscriptionChanged   = errors.New("The preview has expired or the subscription changed. Request a new preview.")
+	ErrNotDepleted           = errors.New("The subscription is not depleted or a scheduled reset is due.")
 	ErrDuplicateSubscription = errors.New("The user already has an active subscription to this plan.")
 )
 
@@ -42,29 +44,16 @@ type SubscriptionChangeState struct {
 // or two active purchases of the same plan.
 func ResolveSubscriptionAction(ctx context.Context, action SubscriptionAction, username, title, newTitle string) (SubscriptionAction, error) {
 	db := DB.WithContext(ctx)
-	if username != "" {
-		var users []User
-		q := db.Select("id").Where("(username = ? OR display_name = ?)", username, username)
-		if action.UserID > 0 {
-			q = q.Where("id = ?", action.UserID)
-		}
-		if err := q.Limit(2).Find(&users).Error; err != nil {
-			return action, err
-		}
-		if len(users) != 1 {
-			return action, ErrSelectUser
-		}
-		action.UserID = users[0].Id
-	}
-	if action.UserID <= 0 {
-		return action, ErrSelectUser
-	}
-	var err error
-	action.PlanID, err = resolvePlanID(db, action.PlanID, title)
+	user, err := ResolveAccountTarget(ctx, action.UserID, username)
 	if err != nil {
 		return action, err
 	}
-	action.NewPlanID, err = resolvePlanID(db, action.NewPlanID, newTitle)
+	action.UserID = user.ID
+	action.PlanID, err = resolvePlanID(db, action.PlanID, title, "plan_id")
+	if err != nil {
+		return action, err
+	}
+	action.NewPlanID, err = resolvePlanID(db, action.NewPlanID, newTitle, "new_plan_id")
 	if err != nil {
 		return action, err
 	}
@@ -75,7 +64,7 @@ func ResolveSubscriptionAction(ctx context.Context, action SubscriptionAction, u
 		return action, nil
 	}
 	var subs []UserSubscription
-	q := db.Select("id", "plan_id").Where("user_id = ?", action.UserID)
+	q := db.Select("id", "plan_id", "end_time", "amount_used").Where("user_id = ?", action.UserID)
 	if action.PlanID > 0 {
 		q = q.Where("plan_id = ?", action.PlanID)
 	}
@@ -85,35 +74,55 @@ func ResolveSubscriptionAction(ctx context.Context, action SubscriptionAction, u
 	if action.Action != "delete" {
 		q = q.Where("status = ? AND end_time > ?", "active", GetDBTimestamp())
 	}
-	if err := q.Limit(2).Find(&subs).Error; err != nil {
+	if err := q.Order("id").Limit(targetLimit + 1).Find(&subs).Error; err != nil {
 		return action, err
 	}
 	if len(subs) == 0 {
 		return action, ErrSubscriptionTarget
 	}
 	if len(subs) > 1 {
-		return action, ErrSelectSubscription
+		return action, subscriptionOptions(ctx, subs)
 	}
 	action.SubscriptionID, action.PlanID = subs[0].Id, subs[0].PlanId
 	return action, nil
 }
 
-func resolvePlanID(db *gorm.DB, id int, title string) (int, error) {
+// Include the period wherever the operator must distinguish equal plan titles.
+func (p SubscriptionPlan) DurationLabel() string {
+	if p.DurationUnit == SubscriptionDurationCustom && p.CustomSeconds > 0 {
+		return fmt.Sprintf("%d 秒", p.CustomSeconds)
+	}
+	unit := map[string]string{SubscriptionDurationYear: "年", SubscriptionDurationMonth: "个月", SubscriptionDurationDay: "天", SubscriptionDurationHour: "小时"}[p.DurationUnit]
+	if unit == "" || p.DurationValue <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d %s", p.DurationValue, unit)
+}
+
+func resolvePlanID(db *gorm.DB, id int, title, field string) (int, error) {
 	if title == "" {
 		return id, nil
 	}
 	var plans []SubscriptionPlan
 	// Clients may omit spaces between Latin and Chinese words. Check every
 	// matching variant together so even an exact spelling never hides a collision.
-	q := db.Select("id").Where("LOWER(REPLACE(title, ' ', '')) = LOWER(REPLACE(?, ' ', ''))", title)
+	q := db.Select("id", "title", "currency", "price_amount", "duration_unit", "duration_value", "custom_seconds").Where("LOWER(REPLACE(title, ' ', '')) = LOWER(REPLACE(?, ' ', ''))", title)
 	if id > 0 {
 		q = q.Where("id = ?", id)
 	}
-	if err := q.Limit(2).Find(&plans).Error; err != nil {
+	if err := q.Order("id").Limit(targetLimit + 1).Find(&plans).Error; err != nil {
 		return 0, err
 	}
 	if len(plans) != 1 {
-		return 0, ErrSelectPlan
+		var options []TargetOption
+		for _, plan := range plans {
+			label := fmt.Sprintf("%s（%g %s）", plan.Title, plan.PriceAmount, plan.Currency)
+			if term := plan.DurationLabel(); term != "" {
+				label = fmt.Sprintf("%s（%s，%g %s）", plan.Title, term, plan.PriceAmount, plan.Currency)
+			}
+			options = append(options, TargetOption{ID: plan.Id, Label: label})
+		}
+		return 0, selectTarget(field, "套餐", options)
 	}
 	return plans[0].Id, nil
 }
@@ -123,10 +132,21 @@ func (s SubscriptionChangeState) Fingerprint() ([32]byte, error) {
 	return sha256.Sum256(data), err
 }
 
+// Use the same definition for diagnosis, preview and the locked write. A
+// scheduled reset can become due without any fields in the preview changing.
+func (s UserSubscription) IsDepletedAt(now int64) bool {
+	return s.Status == "active" && s.StartTime <= now && s.EndTime > now &&
+		s.AmountTotal > 0 && s.AmountUsed >= s.AmountTotal &&
+		(s.NextResetTime == 0 || s.NextResetTime > now)
+}
+
 // Read the current plan directly rather than trusting the display cache. The
 // same selection is verified under locks immediately before the change.
 func inspectSubscriptionAction(tx *gorm.DB, action SubscriptionAction, now int64, lock bool) (SubscriptionChangeState, error) {
 	var state SubscriptionChangeState
+	if action.OnlyIfDepleted && action.Action != "reset" {
+		return state, ErrSubscriptionTarget
+	}
 	if lock {
 		tx = lockForUpdate(tx).Session(&gorm.Session{})
 	}
@@ -186,6 +206,11 @@ func inspectSubscriptionAction(tx *gorm.DB, action SubscriptionAction, now int64
 	}
 	if action.Action != "delete" && (state.Subscription.Status != "active" || state.Subscription.EndTime <= now) {
 		return state, ErrSubscriptionTarget
+	}
+	// GetDBTimestamp was sampled before waiting for row locks. Never use an
+	// earlier timestamp for the final check after another writer releases them.
+	if action.OnlyIfDepleted && !state.Subscription.IsDepletedAt(max(now, common.GetTimestamp())) {
+		return state, ErrNotDepleted
 	}
 	return state, nil
 }

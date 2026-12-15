@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -80,7 +81,12 @@ func insightPage[T any](rows []T, offset int) InsightPage[T] {
 	return p
 }
 
-func (a SubscriptionManagementService) ComparePlans(ctx context.Context, in InsightPageInput) (InsightPage[model.PlanOption], error) {
+type PlanComparisonInput struct {
+	InsightPageInput
+	PublicOnly bool `json:"public_only,omitempty" jsonschema:"Only plans offered for sale to the public."`
+}
+
+func (a SubscriptionManagementService) ComparePlans(ctx context.Context, in PlanComparisonInput) (InsightPage[model.PlanOption], error) {
 	var empty InsightPage[model.PlanOption]
 	if !a.grants.Wallet && !a.grants.Billing {
 		return empty, errInsightDenied
@@ -88,10 +94,11 @@ func (a SubscriptionManagementService) ComparePlans(ctx context.Context, in Insi
 	if in.Offset < 0 || in.Offset > maxInsightOffset {
 		return empty, errInsightInput
 	}
-	if !a.grants.Billing && !operation_setting.IsPaymentComplianceConfirmed() {
+	includeDisabled := a.grants.Billing && !in.PublicOnly
+	if !includeDisabled && !operation_setting.IsPaymentComplianceConfirmed() {
 		return InsightPage[model.PlanOption]{Items: []model.PlanOption{}}, nil
 	}
-	plans, err := model.GetPlanOptions(ctx, a.grants.Billing, in.Offset, insightPageSize+1)
+	plans, err := model.GetPlanOptions(ctx, includeDisabled, in.Offset, insightPageSize+1)
 	if err != nil {
 		return empty, errInsightQuery
 	}
@@ -146,19 +153,40 @@ func (a PersonalUsageService) CheckMyAllowance(ctx context.Context, in InsightPa
 }
 
 type SubscriptionDiagnosisInput struct {
-	UserID int `json:"user_id" jsonschema:"Positive New API user ID"`
-	PlanID int `json:"plan_id,omitempty" jsonschema:"Optional plan ID to investigate"`
-	Offset int `json:"offset,omitempty" jsonschema:"Follow next_offset if present"`
+	UserID   int    `json:"user_id,omitempty" jsonschema:"Selected New API user ID, or provide username"`
+	Username string `json:"username,omitempty" jsonschema:"Exact site account or display name. Supply user_id to disambiguate."`
+	PlanID   int    `json:"plan_id,omitempty" jsonschema:"Optional plan ID to investigate"`
+	Offset   int    `json:"offset,omitempty" jsonschema:"Follow next_offset if present"`
 }
 
-func (a SubscriptionManagementService) DiagnoseUserSubscription(ctx context.Context, in SubscriptionDiagnosisInput) (AllowanceReport, error) {
+type SubscriptionDiagnosis struct {
+	Account   *model.AccountTarget   `json:"account,omitempty"`
+	Report    *AllowanceReport       `json:"report,omitempty"`
+	Selection *model.TargetSelection `json:"selection,omitempty"`
+}
+
+func (a SubscriptionManagementService) DiagnoseUserSubscription(ctx context.Context, in SubscriptionDiagnosisInput) (SubscriptionDiagnosis, error) {
+	var result SubscriptionDiagnosis
 	if !a.grants.Billing {
-		return AllowanceReport{}, errInsightDenied
+		return result, errInsightDenied
 	}
-	if in.UserID <= 0 || int64(in.UserID) > 9007199254740991 || in.PlanID < 0 || int64(in.PlanID) > 9007199254740991 || in.Offset < 0 || in.Offset > maxInsightOffset {
-		return AllowanceReport{}, errInsightInput
+	name := strings.TrimSpace(in.Username)
+	if in.UserID < 0 || (in.UserID == 0 && name == "") || len(in.Username) > 512 || int64(in.UserID) > 9007199254740991 || in.PlanID < 0 || int64(in.PlanID) > 9007199254740991 || in.Offset < 0 || in.Offset > maxInsightOffset {
+		return result, errInsightInput
 	}
-	return subscriptionHealth(ctx, in.UserID, in.PlanID, in.Offset, true)
+	account, err := model.ResolveAccountTarget(ctx, in.UserID, name)
+	if errors.As(err, &result.Selection) {
+		return result, nil
+	}
+	if err != nil {
+		return result, errInsightQuery
+	}
+	report, err := subscriptionHealth(ctx, account.ID, in.PlanID, in.Offset, true)
+	if err != nil {
+		return result, err
+	}
+	result.Account, result.Report = &account, &report
+	return result, nil
 }
 
 // A due reset has not necessarily been applied. Never mutate the subscription
@@ -185,7 +213,7 @@ func subscriptionHealth(ctx context.Context, userID, planID, offset int, history
 			item.Status = "reset_due"
 		case !item.Unlimited:
 			item.Remaining = new(max(int64(0), sub.AmountTotal-sub.AmountUsed))
-			if *item.Remaining == 0 {
+			if sub.IsDepletedAt(now) {
 				item.Status = "depleted"
 			}
 		}

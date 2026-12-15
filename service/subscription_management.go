@@ -38,21 +38,23 @@ type SubscriptionChangeInput struct {
 	NewPlanID        int    `json:"new_plan_id,omitempty" jsonschema:"Destination plan ID for switch only"`
 	NewPlanTitle     string `json:"new_plan_title,omitempty" jsonschema:"Destination plan title instead of new_plan_id"`
 	AdvanceResetTime bool   `json:"advance_reset_time,omitempty" jsonschema:"Only for reset, true only if asked to recompute the schedule"`
+	OnlyIfDepleted   bool   `json:"only_if_depleted,omitempty" jsonschema:"For conditional reset set true. Requires exhausted finite quota and no scheduled reset due at both preview and confirmation."`
 }
 type SubscriptionPreview struct {
-	Summary        string                   `json:"summary"`
-	Change         model.SubscriptionAction `json:"change"`
-	User           string                   `json:"username"`
-	Plan           string                   `json:"plan_title"`
-	Impact         string                   `json:"impact"`
-	CurrentGroup   string                   `json:"current_group"`
-	UpgradeGroup   string                   `json:"upgrade_group,omitempty"`
-	Quota          int64                    `json:"total_quota"`
-	Used           int64                    `json:"used_quota"`
-	NextReset      int64                    `json:"next_reset_time,omitempty"`
-	EndTime        int64                    `json:"end_time,omitempty"`
-	ConfirmationID string                   `json:"confirmation_id"`
-	ExpiresAt      int64                    `json:"expires_at"`
+	Summary        string                    `json:"summary"`
+	Selection      *model.TargetSelection    `json:"selection,omitempty"`
+	Change         *model.SubscriptionAction `json:"change,omitempty"`
+	User           string                    `json:"username,omitempty"`
+	Plan           string                    `json:"plan_title,omitempty"`
+	Impact         string                    `json:"impact,omitempty"`
+	CurrentGroup   string                    `json:"current_group,omitempty"`
+	UpgradeGroup   string                    `json:"upgrade_group,omitempty"`
+	Quota          *int64                    `json:"total_quota,omitempty"`
+	Used           *int64                    `json:"used_quota,omitempty"`
+	NextReset      int64                     `json:"next_reset_time,omitempty"`
+	EndTime        int64                     `json:"end_time,omitempty"`
+	ConfirmationID string                    `json:"confirmation_id,omitempty"`
+	ExpiresAt      int64                     `json:"expires_at,omitempty"`
 }
 
 type ConfirmSubscriptionInput struct {
@@ -98,6 +100,10 @@ func (a SubscriptionManagementService) PreviewSubscriptionChange(ctx context.Con
 	}
 	if err != nil {
 		delete(a.changes.pending, a.tokenID)
+		var selection *model.TargetSelection
+		if errors.As(err, &selection) {
+			return SubscriptionPreview{Summary: selection.Prompt, Selection: selection}, nil
+		}
 		return SubscriptionPreview{}, err
 	}
 	approval.operator = a.userID
@@ -115,12 +121,14 @@ func prepareSubscriptionChange(ctx context.Context, input SubscriptionChangeInpu
 		input.NewPlanID, input.NewPlanTitle = input.PlanID, input.PlanTitle
 		input.PlanID, input.PlanTitle = 0, ""
 	}
-	in := model.SubscriptionAction{Action: input.Action, UserID: input.UserID, PlanID: input.PlanID, NewPlanID: input.NewPlanID, SubscriptionID: input.SubscriptionID, AdvanceResetTime: input.AdvanceResetTime}
+	in := model.SubscriptionAction{
+		Action: input.Action, UserID: input.UserID, PlanID: input.PlanID, NewPlanID: input.NewPlanID, SubscriptionID: input.SubscriptionID,
+		AdvanceResetTime: input.AdvanceResetTime, OnlyIfDepleted: input.OnlyIfDepleted,
+	}
 	username, title, newTitle := strings.TrimSpace(input.Username), strings.TrimSpace(input.PlanTitle), strings.TrimSpace(input.NewPlanTitle)
 	if min(in.UserID, in.PlanID, in.SubscriptionID, in.NewPlanID) < 0 || int64(max(in.UserID, in.PlanID, in.SubscriptionID, in.NewPlanID)) > 9007199254740991 ||
 		max(len(username), len(title), len(newTitle)) > 512 || (in.Action == "bind" && in.SubscriptionID != 0) || (in.Action == "delete" && in.SubscriptionID == 0) ||
-		(in.Action == "switch") != (in.NewPlanID > 0 || newTitle != "") || in.Action != "reset" && in.AdvanceResetTime ||
-		(in.Action != "switch" && in.PlanID == 0 && title == "" && in.SubscriptionID == 0) {
+		(in.Action != "switch" && (in.NewPlanID > 0 || newTitle != "")) || in.Action != "reset" && (in.AdvanceResetTime || in.OnlyIfDepleted) {
 		return preview, errInsightInput
 	}
 	switch in.Action {
@@ -142,15 +150,29 @@ func prepareSubscriptionChange(ctx context.Context, input SubscriptionChangeInpu
 	default:
 		return preview, errInsightInput
 	}
+	if in.UserID == 0 && username == "" {
+		if in.PlanID == 0 && title == "" && newTitle == "" && in.NewPlanID == 0 && in.SubscriptionID == 0 {
+			return preview, errInsightInput
+		}
+		return preview, model.MissingInput("username", "办理对象的站内账号名")
+	}
+	if in.Action == "bind" && in.PlanID == 0 && title == "" {
+		return preview, model.MissingInput("plan_title", "开通的套餐名称")
+	}
+	if in.Action == "switch" && in.NewPlanID == 0 && newTitle == "" {
+		return preview, model.MissingInput("new_plan_title", "要换成的套餐名称")
+	}
 	in, err := model.ResolveSubscriptionAction(ctx, in, username, title, newTitle)
 	if err != nil {
+		var selection *model.TargetSelection
+		if errors.As(err, &selection) {
+			return preview, selection
+		}
 		switch err {
 		case model.ErrSelectUser:
 			return preview, errors.New("无法唯一确定账号，请指定用户 ID。")
 		case model.ErrSelectPlan:
 			return preview, errors.New("无法唯一确定套餐，请指定套餐 ID。")
-		case model.ErrSelectSubscription:
-			return preview, errors.New("匹配到多份订阅，请指定要操作的订阅编号。")
 		case model.ErrSubscriptionTarget:
 			return preview, errors.New("该用户没有符合条件的订阅。")
 		default:
@@ -159,6 +181,9 @@ func prepareSubscriptionChange(ctx context.Context, input SubscriptionChangeInpu
 	}
 	state, err := model.PreviewSubscriptionAction(ctx, in)
 	if err != nil {
+		if errors.Is(err, model.ErrNotDepleted) {
+			return preview, errors.New("额度未用尽或已到自动重置时间，没有生成重置预览。")
+		}
 		if errors.Is(err, model.ErrDuplicateSubscription) {
 			return preview, errors.New("这个账号已有同款有效套餐。如需延长时间，请选择续期。")
 		}
@@ -171,17 +196,20 @@ func prepareSubscriptionChange(ctx context.Context, input SubscriptionChangeInpu
 	if err != nil {
 		return preview, errInsightQuery
 	}
-	preview.Change = in
+	preview.Change = &in
 	preview.User, preview.Plan, preview.CurrentGroup = state.Username, state.Plan.Title, state.Group
 	who := fmt.Sprintf("%s（#%d）", state.Username, in.UserID)
 	if username != "" && username != state.Username {
 		who = fmt.Sprintf("%s（%s，#%d）", username, state.Username, in.UserID)
 	}
 	plan := "「" + state.Plan.Title + "」"
+	if term := state.Plan.DurationLabel(); term != "" && (in.Action == "bind" || in.Action == "renew") {
+		plan += "（" + term + "）"
+	}
 	if input.PlanID != 0 {
 		plan += fmt.Sprintf("（套餐 #%d）", in.PlanID)
 	}
-	if input.SubscriptionID != 0 {
+	if in.SubscriptionID != 0 {
 		plan += fmt.Sprintf("（订阅 #%d）", in.SubscriptionID)
 	}
 	label := who + "的" + plan
@@ -195,6 +223,9 @@ func prepareSubscriptionChange(ctx context.Context, input SubscriptionChangeInpu
 	}
 	if state.NewPlan != nil {
 		dest := "「" + state.NewPlan.Title + "」"
+		if term := state.NewPlan.DurationLabel(); term != "" {
+			dest += "（" + term + "）"
+		}
 		if input.NewPlanID != 0 {
 			dest += fmt.Sprintf("（套餐 #%d）", in.NewPlanID)
 		}
@@ -203,9 +234,9 @@ func prepareSubscriptionChange(ctx context.Context, input SubscriptionChangeInpu
 		preview.UpgradeGroup = state.NewPlan.UpgradeGroup
 	}
 	if in.Action == "bind" {
-		preview.Quota, preview.UpgradeGroup = state.Plan.TotalAmount, state.Plan.UpgradeGroup
+		preview.Quota, preview.Used, preview.UpgradeGroup = &state.Plan.TotalAmount, new(int64), state.Plan.UpgradeGroup
 	} else {
-		preview.Quota, preview.Used = state.Subscription.AmountTotal, state.Subscription.AmountUsed
+		preview.Quota, preview.Used = &state.Subscription.AmountTotal, &state.Subscription.AmountUsed
 		preview.NextReset, preview.EndTime = state.Subscription.NextResetTime, state.Subscription.EndTime
 	}
 	if preview.UpgradeGroup != "" && preview.UpgradeGroup != state.Group {
@@ -215,6 +246,9 @@ func prepareSubscriptionChange(ctx context.Context, input SubscriptionChangeInpu
 		preview.Impact += "，原分组权益可能回退"
 	}
 	preview.Summary = description + "，" + preview.Impact + "。"
+	if in.OnlyIfDepleted {
+		preview.Summary = label + "的额度用光了，帮他清零吗？" + preview.Impact + "，执行时额度已恢复就不动。"
+	}
 	approval.label, approval.target, approval.fingerprint = label, in, hash
 	return preview, nil
 }
@@ -237,6 +271,9 @@ func (a SubscriptionManagementService) ConfirmSubscriptionChange(ctx context.Con
 	}
 	result, err := model.ApplySubscriptionAction(ctx, a.userID, a.tokenID, approval.target, approval.fingerprint, approval.expires)
 	if err != nil {
+		if errors.Is(err, model.ErrNotDepleted) {
+			return empty, errors.New("额度已恢复或已到自动重置时间，未重置。")
+		}
 		if errors.Is(err, model.ErrSubscriptionChanged) || errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, model.ErrDuplicateSubscription) || errors.Is(err, model.ErrSubscriptionTarget) {
 			return empty, model.ErrSubscriptionChanged
 		}
@@ -245,6 +282,9 @@ func (a SubscriptionManagementService) ConfirmSubscriptionChange(ctx context.Con
 	action := "subscription." + result.Action
 	operator := &model.AuditAdminInfo{AdminID: a.userID, AdminRole: a.role, AuthMethod: "access_token"}
 	params := map[string]any{"target_user_id": result.UserID, "plan_id": result.PlanID, "subscription_id": result.SubscriptionID, "advance_reset_time": approval.target.AdvanceResetTime, "source": "mcp"}
+	if approval.target.OnlyIfDepleted {
+		params["only_if_depleted"] = true
+	}
 	if result.PreviousSubscriptionID > 0 {
 		params["previous_subscription_id"] = result.PreviousSubscriptionID
 		params["previous_plan_id"] = approval.target.PlanID

@@ -24,7 +24,7 @@ var reportLocation = func() *time.Location {
 }()
 
 type ReportPeriod struct {
-	Period string `json:"period,omitempty" jsonschema:"Beijing time: today, yesterday, this_week, this_month, last_7_days, or custom with start and end. Default today."`
+	Period string `json:"period,omitempty" jsonschema:"北京时间。today 默认今天，yesterday 昨天，this_week 本周，this_month 本月，last_month 上个完整自然月，last_month_rolling 最近一个月，last_7_days 近七天，custom 自定起止。"`
 	Start  string `json:"start,omitempty" jsonschema:"Inclusive Beijing time YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS]"`
 	End    string `json:"end,omitempty" jsonschema:"Exclusive Beijing time. For a whole day use the following midnight."`
 }
@@ -62,6 +62,13 @@ func (p ReportPeriod) window(now time.Time, limit int64) (ReportWindow, error) {
 		start = midnight.AddDate(0, 0, -(int(midnight.Weekday())+6)%7)
 	case "this_month":
 		start = midnight.AddDate(0, 0, 1-now.Day())
+	case "last_month":
+		end = midnight.AddDate(0, 0, 1-now.Day())
+		start = end.AddDate(0, -1, 0)
+	case "last_month_rolling":
+		// Clamp March 31 to February 28/29 rather than normalizing to March.
+		last := midnight.AddDate(0, 0, -now.Day())
+		start = time.Date(last.Year(), last.Month(), min(now.Day(), last.Day()), now.Hour(), now.Minute(), now.Second(), 0, reportLocation)
 	case "last_7_days":
 		start = end.AddDate(0, 0, -7)
 	case "custom":
@@ -109,33 +116,89 @@ func spendingReport(w ReportWindow, totals model.ConsumptionSummary) SpendingRep
 	return SpendingReport{Window: w, ConsumptionSummary: totals, Formatted: quotaDisplay(totals.Quota)}
 }
 
-func (a PersonalUsageService) AnalyzeMySpending(ctx context.Context, in ReportPeriod) (SpendingReport, error) {
-	if !a.grants.Usage {
-		return SpendingReport{}, errInsightDenied
+type UsageInput struct {
+	ReportPeriod
+	Username   string `json:"username,omitempty" jsonschema:"站内账号名。管理查询也可给显示名，重名后按选项补 user_id。"`
+	UserID     int    `json:"user_id,omitempty" jsonschema:"Only for an administrator selecting a specific user."`
+	PublicOnly bool   `json:"public_only,omitempty" jsonschema:"Exact username required. Totals only, no per-model or call details."`
+}
+
+type UsageSummary struct {
+	Window ReportWindow `json:"window"`
+	model.UsageTotals
+	Formatted string `json:"formatted"`
+}
+
+type UsageAnalysis struct {
+	Username  string                 `json:"username,omitempty"`
+	Selection *model.TargetSelection `json:"selection,omitempty"`
+	Summary   *UsageSummary          `json:"summary,omitempty"`
+	Report    *SpendingReport        `json:"report,omitempty"`
+}
+
+func (a PersonalUsageService) AnalyzeUsage(ctx context.Context, in UsageInput) (UsageAnalysis, error) {
+	var result UsageAnalysis
+	name := strings.TrimSpace(in.Username)
+	targeted := in.UserID != 0 || in.Username != "" || in.PublicOnly
+	if (targeted && !a.grants.SiteUsage) || (!targeted && !a.grants.Usage) {
+		return result, errInsightDenied
+	}
+	if in.UserID < 0 || int64(in.UserID) > 9007199254740991 || len(in.Username) > 512 ||
+		(in.Username != "" && name == "") || (in.PublicOnly && in.UserID != 0) {
+		return result, errInsightInput
 	}
 	w, err := in.window(time.Now(), operation_setting.GetLogSetting().MaxRangeSeconds())
 	if err != nil {
-		return SpendingReport{}, err
+		return result, err
 	}
 	f := model.ConsumptionFilter{Start: w.From, End: w.To, UserID: a.userID}
+	if in.PublicOnly && name == "" {
+		result.Selection = model.MissingInput("username", "查询对象的完整站内账号名")
+		return result, nil
+	}
+	if targeted {
+		var account model.AccountTarget
+		if in.PublicOnly {
+			account, err = model.ResolveUsageUsername(ctx, name)
+		} else {
+			account, err = model.ResolveAccountTarget(ctx, in.UserID, name)
+		}
+		if errors.As(err, &result.Selection) {
+			return result, nil
+		}
+		if err != nil {
+			return result, errInsightQuery
+		}
+		f.UserID, result.Username = account.ID, account.Username
+	}
+	if in.PublicOnly {
+		total, err := f.UsageTotals(ctx)
+		if err != nil {
+			return UsageAnalysis{}, errInsightQuery
+		}
+		result.Summary = &UsageSummary{Window: w, UsageTotals: total, Formatted: quotaDisplay(total.Quota)}
+		return result, nil
+	}
 	totals, err := f.Summarize(ctx, 8)
 	if err != nil {
-		return SpendingReport{}, errInsightQuery
+		return UsageAnalysis{}, errInsightQuery
 	}
 	recent, err := f.Recent(ctx, 5)
 	if err != nil {
-		return SpendingReport{}, errInsightQuery
+		return UsageAnalysis{}, errInsightQuery
 	}
 	report := spendingReport(w, totals)
 	report.Recent = recent
-	return report, nil
+	result.Report = &report
+	return result, nil
 }
 
 type SettlementInput struct {
 	ReportPeriod
-	ChannelID int   `json:"channel_id" jsonschema:"Required explicit New API channel ID"`
-	MemberIDs []int `json:"member_ids,omitempty" jsonschema:"Optional New API user IDs to allocate. Everyone else is grouped under other. Omit for all users."`
-	Offset    int   `json:"offset,omitempty" jsonschema:"Follow next_offset for more members."`
+	ChannelID   int    `json:"channel_id,omitempty" jsonschema:"Channel ID or provide channel_name"`
+	ChannelName string `json:"channel_name,omitempty" jsonschema:"Exact channel name. Supply channel_id to disambiguate."`
+	MemberIDs   []int  `json:"member_ids,omitempty" jsonschema:"Optional New API user IDs to allocate. Everyone else is grouped under other. Omit for all users."`
+	Offset      int    `json:"offset,omitempty" jsonschema:"Follow next_offset for more members."`
 }
 
 type SettlementShare struct {
@@ -144,11 +207,17 @@ type SettlementShare struct {
 	Percent   float64 `json:"percent"`
 }
 type ChannelSettlement struct {
-	ChannelID int `json:"channel_id"`
+	ChannelID   int    `json:"channel_id"`
+	ChannelName string `json:"channel_name,omitempty"`
 	SpendingReport
 	MemberCount int                          `json:"member_count"`
 	Members     InsightPage[SettlementShare] `json:"members"`
 	Other       SettlementShare              `json:"other"`
+}
+
+type SettlementResult struct {
+	Report    *ChannelSettlement     `json:"report,omitempty"`
+	Selection *model.TargetSelection `json:"selection,omitempty"`
 }
 
 func shareOf(item model.ChannelMemberSpend, total int64) SettlementShare {
@@ -158,30 +227,39 @@ func shareOf(item model.ChannelMemberSpend, total int64) SettlementShare {
 	}
 	return share
 }
-func (a ChannelSettlementService) SettleChannelUsage(ctx context.Context, in SettlementInput) (ChannelSettlement, error) {
+func (a ChannelSettlementService) SettleChannelUsage(ctx context.Context, in SettlementInput) (SettlementResult, error) {
+	var result SettlementResult
 	if !a.grants.SiteUsage {
-		return ChannelSettlement{}, errInsightDenied
+		return result, errInsightDenied
 	}
-	if in.ChannelID <= 0 || int64(in.ChannelID) > 9007199254740991 || len(in.MemberIDs) > 200 || in.Offset < 0 || in.Offset > maxInsightOffset {
-		return ChannelSettlement{}, errInsightInput
+	in.ChannelName = strings.TrimSpace(in.ChannelName)
+	if in.ChannelID < 0 || (in.ChannelID == 0 && in.ChannelName == "") || len(in.ChannelName) > 512 || int64(in.ChannelID) > 9007199254740991 || len(in.MemberIDs) > 200 || in.Offset < 0 || in.Offset > maxInsightOffset {
+		return result, errInsightInput
 	}
 	selected := make(map[int]bool, len(in.MemberIDs))
 	for _, id := range in.MemberIDs {
 		if id <= 0 || int64(id) > 9007199254740991 || selected[id] {
-			return ChannelSettlement{}, errInsightInput
+			return result, errInsightInput
 		}
 		selected[id] = true
 	}
 	w, err := in.window(time.Now(), 366*86400)
 	if err != nil {
-		return ChannelSettlement{}, err
+		return result, err
+	}
+	in.ChannelID, err = model.ResolveChannelTarget(ctx, in.ChannelID, in.ChannelName)
+	if errors.As(err, &result.Selection) {
+		return result, nil
+	}
+	if err != nil {
+		return result, errInsightQuery
 	}
 	f := model.ConsumptionFilter{Start: w.From, End: w.To, ChannelID: in.ChannelID}
 	totals, err := f.Summarize(ctx, 8)
 	if err != nil {
-		return ChannelSettlement{}, errInsightQuery
+		return result, errInsightQuery
 	}
-	report := ChannelSettlement{ChannelID: in.ChannelID, SpendingReport: spendingReport(w, totals)}
+	report := &ChannelSettlement{ChannelID: in.ChannelID, ChannelName: in.ChannelName, SpendingReport: spendingReport(w, totals)}
 	members := []SettlementShare{}
 	var other model.ChannelMemberSpend
 	var counted, requests int64
@@ -199,14 +277,15 @@ func (a ChannelSettlementService) SettleChannelUsage(ctx context.Context, in Set
 		report.MemberCount++
 	})
 	if err != nil {
-		return ChannelSettlement{}, errInsightQuery
+		return result, errInsightQuery
 	}
 	if counted != totals.Quota || requests != totals.Requests {
-		return ChannelSettlement{}, errors.New("Channel usage changed while reading. Repeat the report.")
+		return result, errors.New("Channel usage changed while reading. Repeat the report.")
 	}
 	report.Members = insightPage(members, in.Offset)
 	report.Other = shareOf(other, totals.Quota)
-	return report, nil
+	result.Report = report
+	return result, nil
 }
 
 type SiteActivity struct {

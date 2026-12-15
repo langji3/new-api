@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,9 +21,37 @@ import (
 	"gorm.io/gorm"
 )
 
+// Non-SQLite runs require a fresh, disposable database dedicated to this test.
+func setupMCPTestDB(t *testing.T) {
+	t.Helper()
+	dsn := os.Getenv("TEST_MCP_DSN")
+	if dsn == "" {
+		setupRelayRouterTestDB(t)
+		return
+	}
+	require.True(t, strings.Contains(dsn, "/xiaolan_mcp_test_") && strings.Contains(dsn, "127.0.0.1:"), "use a disposable local MCP test database")
+	t.Setenv("SQL_DSN", dsn)
+	t.Setenv("LOG_SQL_DSN", "")
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	prev, prevLog, redis, master := model.DB, model.LOG_DB, common.RedisEnabled, common.IsMasterNode
+	common.RedisEnabled, common.IsMasterNode = false, false
+	require.NoError(t, model.InitDB())
+	db := model.DB
+	model.LOG_DB = db
+	require.False(t, db.Migrator().HasTable(&model.User{}), "MCP fixture requires an empty database")
+	t.Cleanup(func() {
+		conn, err := db.DB()
+		require.NoError(t, err)
+		assert.NoError(t, conn.Close())
+		model.DB, model.LOG_DB, common.RedisEnabled, common.IsMasterNode = prev, prevLog, redis, master
+		common.SetDatabaseTypes(oldMain, oldLog)
+	})
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}))
+}
+
 func TestMCPScenarios(t *testing.T) {
-	setupRelayRouterTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.Log{}, &model.SubscriptionPlan{}, &model.UserSubscription{}))
+	setupMCPTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.Log{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.Channel{}))
 	var version string
 	versionQuery := "SELECT VERSION()"
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
@@ -151,8 +181,8 @@ func TestMCPScenarios(t *testing.T) {
 		auth string
 		want []string
 	}{
-		{mine, []string{"check_my_allowance", "compare_plans", "analyze_my_spending", "discover_models"}},
-		{admin, []string{"diagnose_user_subscription", "compare_plans", "review_site_activity", "settle_channel_usage"}},
+		{mine, []string{"check_my_allowance", "compare_plans", "analyze_usage", "discover_models"}},
+		{admin, []string{"diagnose_user_subscription", "compare_plans", "analyze_usage", "review_site_activity", "settle_channel_usage"}},
 		{writer, []string{"diagnose_user_subscription", "compare_plans"}},
 	} {
 		res := post(tc.auth, "tools/list", gin.H{}, nil)
@@ -179,6 +209,9 @@ func TestMCPScenarios(t *testing.T) {
 	assert.Contains(t, plans, "Monthly")
 	assert.NotContains(t, plans, "Hidden")
 	assert.Contains(t, call(admin, "compare_plans", gin.H{}), "Hidden")
+	publicPlans := call(admin, "compare_plans", gin.H{"public_only": true})
+	assert.Contains(t, publicPlans, "Monthly")
+	assert.NotContains(t, publicPlans, "Hidden")
 	allowance := call(mine, "check_my_allowance", gin.H{})
 	for _, want := range []string{`"wallet_quota":4321`, `"remaining":700`, `"plan_title":"Monthly"`, "depleted", "reset_due"} {
 		assert.Contains(t, allowance, want)
@@ -192,13 +225,13 @@ func TestMCPScenarios(t *testing.T) {
 	assert.Contains(t, diagnosis, `"overlapping_same_plan":true`)
 	assert.Contains(t, diagnosis, "expired")
 	assert.NotContains(t, diagnosis, "wallet_quota")
-	spend := call(mine, "analyze_my_spending", gin.H{"period": "last_7_days"})
+	spend := call(mine, "analyze_usage", gin.H{"period": "last_7_days"})
 	assert.Contains(t, spend, `"total_quota":130`)
 	assert.Contains(t, spend, `"spent_quota":70`)
 	assert.NotContains(t, spend, "other-model")
 	assert.Contains(t, call(admin, "review_site_activity", gin.H{"period": "last_7_days"}), `"total_quota":630`)
 	assert.JSONEq(t, `{"models":["open-model"],"count":1}`, call(mine, "discover_models", gin.H{"query": "MODEL"}))
-	assert.Contains(t, call(mine, "analyze_my_spending", gin.H{}), "T00:00:00+08:00")
+	assert.Contains(t, call(mine, "analyze_usage", gin.H{}), "T00:00:00+08:00")
 	edge := time.Date(2025, 2, 1, 0, 0, 0, 0, time.FixedZone("Asia/Shanghai", 8*3600)).Unix()
 	usage := []model.Log{
 		{UserId: member, Username: "amy", ChannelId: 3, CreatedAt: edge, Type: model.LogTypeConsume, Quota: 30, PromptTokens: 12, CompletionTokens: 8, ModelName: "demo"},
@@ -210,7 +243,30 @@ func TestMCPScenarios(t *testing.T) {
 	}
 	require.NoError(t, model.DB.Create(&usage).Error)
 	period := gin.H{"start": "2025-02-01", "end": "2025-02-02"}
-	assert.Contains(t, call(mine, "analyze_my_spending", period), `"total_quota":1030`)
+	assert.Contains(t, call(mine, "analyze_usage", period), `"total_quota":1030`)
+	t.Run("account usage by exact name and bounded public summary", func(t *testing.T) {
+		byName := gin.H{"username": "amy", "start": period["start"], "end": period["end"]}
+		full := call(admin, "analyze_usage", byName)
+		assert.Contains(t, full, `"total_quota":1030`)
+		assert.Contains(t, full, `"top_models"`)
+		assert.Contains(t, full, `"another"`)
+		assert.NotContains(t, full, `"other-model"`)
+		byName["public_only"] = true
+		summary := call(admin, "analyze_usage", byName)
+		for _, value := range []string{`"username":"amy"`, `"total_quota":1030`, `"total_requests":2`, `"prompt_tokens":12`, `"completion_tokens":8`, `"formatted"`} {
+			assert.Contains(t, summary, value)
+		}
+		for _, label := range []string{"user_id", "recent_calls", "top_models", "another", "wallet", "subscription", "channel_id", "token_name", "display_name"} {
+			assert.NotContains(t, summary, label)
+		}
+		assert.Contains(t, call(admin, "analyze_usage", gin.H{"user_id": second, "start": period["start"], "end": period["end"]}), `"total_quota":70`)
+		assert.Contains(t, call(admin, "analyze_usage", gin.H{"username": "eve", "period": "last_7_days", "public_only": true}), `"total_requests":0`)
+		for _, name := range []string{"amy%", "am_", "nobody"} {
+			absent := call(admin, "analyze_usage", gin.H{"username": name, "public_only": true})
+			assert.Contains(t, absent, "not_found")
+			assert.NotContains(t, absent, "total_quota")
+		}
+	})
 	site := call(admin, "review_site_activity", period)
 	for _, want := range []string{`"total_quota":1100`, `"previous_quota":200`, `"quota_change_percent":450`, `"channel_id":4`} {
 		assert.Contains(t, site, want)
@@ -222,16 +278,70 @@ func TestMCPScenarios(t *testing.T) {
 		assert.Contains(t, settlement, want)
 	}
 	assert.NotContains(t, settlement, "bob")
+	require.NoError(t, model.DB.Create(&[]model.Channel{
+		{Id: 3, Name: "北美线路", Key: "private-key-name"},
+		{Id: 4, Name: "共享线路", Key: "private-key-name"},
+		{Id: 5, Name: "共享线路", Key: "private-key-name"},
+	}).Error)
+	byName := call(admin, "settle_channel_usage", gin.H{"channel_name": "北美线路", "start": "2025-02-01", "end": "2025-02-02"})
+	for _, want := range []string{`"channel_id":3`, `"total_quota":100`, `"percent":30`, `"percent":70`, "amy", "bob"} {
+		assert.Contains(t, byName, want)
+	}
+	for _, q := range []gin.H{{"channel_name": "共享线路"}, {"channel_name": "没有的线路"}, {"channel_name": "北美线路", "channel_id": 4}} {
+		body := call(admin, "settle_channel_usage", q)
+		assert.Contains(t, body, `"field":"channel_id"`)
+		assert.NotContains(t, body, `"total_quota"`)
+	}
+	previousMonth := call(admin, "settle_channel_usage", gin.H{"channel_name": "北美线路", "period": "last_month"})
+	thisMonth := time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600))
+	first := time.Date(thisMonth.Year(), thisMonth.Month(), 1, 0, 0, 0, 0, thisMonth.Location())
+	assert.Contains(t, previousMonth, first.AddDate(0, -1, 0).Format(time.RFC3339))
+	assert.Contains(t, previousMonth, first.Format(time.RFC3339))
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", member).Updates(map[string]any{"display_name": "小王", "email": "private-content"}).Error)
+	byDisplay := call(admin, "diagnose_user_subscription", gin.H{"username": "小王"})
+	assert.Contains(t, byDisplay, `"username":"amy"`)
+	assert.Contains(t, byDisplay, `"remaining":700`)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", second).Update("display_name", "小王").Error)
+	pick := call(admin, "diagnose_user_subscription", gin.H{"username": "小王"})
+	assert.Contains(t, pick, `"label":"amy"`)
+	assert.Contains(t, pick, `"label":"bob"`)
+	for _, want := range []string{"needs_selection", "amy", "bob", `"field":"user_id"`} {
+		assert.Contains(t, pick, want)
+	}
+	assert.NotContains(t, pick, "Monthly")
+	assert.NotContains(t, pick, "remaining")
+	assert.Contains(t, call(admin, "diagnose_user_subscription", gin.H{"username": "小王", "user_id": second}), "Hidden")
+	assert.Contains(t, call(admin, "diagnose_user_subscription", gin.H{"username": "未注册"}), "not_found")
+	assert.Contains(t, call(admin, "diagnose_user_subscription", gin.H{"username": "小王", "user_id": manager}), "not_found")
+	assert.Contains(t, call(admin, "analyze_usage", gin.H{"username": "小王"}), "needs_selection")
+	publicUnmatched := call(admin, "analyze_usage", gin.H{"username": "小王", "public_only": true})
+	assert.Contains(t, publicUnmatched, "not_found")
+	assert.NotContains(t, publicUnmatched, "amy")
+	assert.NotContains(t, publicUnmatched, "bob")
+	missingAccount := call(admin, "analyze_usage", gin.H{"period": "last_month_rolling", "public_only": true})
+	assert.Contains(t, missingAccount, "needs_input")
+	assert.Contains(t, missingAccount, `"field":"username"`)
+	assert.NotContains(t, missingAccount, "total_quota")
+	assert.NotContains(t, missingAccount, "recent_calls")
 
 	for _, test := range []struct {
 		auth, name string
 		args       gin.H
 	}{
 		{mine, "diagnose_user_subscription", gin.H{"user_id": second}},
+		{mine, "diagnose_user_subscription", gin.H{"username": "小王"}},
+		{mine, "settle_channel_usage", gin.H{"channel_name": "北美线路"}},
 		{mine, "check_my_allowance", gin.H{"user_id": second}},
 		{admin, "reset_usage", gin.H{"user_id": member}},
 		{admin, "diagnose_user_subscription", gin.H{"user_id": 0}},
-		{mine, "analyze_my_spending", gin.H{"start": "2026-01-01"}},
+		{mine, "analyze_usage", gin.H{"start": "2026-01-01"}},
+		{mine, "analyze_usage", gin.H{"username": "bob"}},
+		{mine, "analyze_usage", gin.H{"user_id": second}},
+		{mine, "analyze_usage", gin.H{"username": "bob", "public_only": true}},
+		{admin, "analyze_usage", gin.H{}},
+		{admin, "analyze_usage", gin.H{"public_only": true, "username": "amy", "user_id": second}},
+		{admin, "analyze_usage", gin.H{"username": "amy", "start": "2025-01-02", "end": "2025-01-01"}},
+		{writer, "analyze_usage", gin.H{"username": "amy"}},
 		{mine, "discover_models", gin.H{"group": "hidden-group"}},
 		{mine, "settle_channel_usage", period},
 		{admin, "settle_channel_usage", gin.H{}},
@@ -249,6 +359,7 @@ func TestMCPScenarios(t *testing.T) {
 	SetApiRouter(engine)
 	assert.NotContains(t, post(admin, "tools/list", gin.H{}, nil).Body.String(), "confirm_subscription_change")
 	assert.Contains(t, post(writer, "tools/list", gin.H{}, nil).Body.String(), "confirm_subscription_change")
+	assert.Contains(t, post(writer, "tools/list", gin.H{}, nil).Body.String(), "only_if_depleted")
 	t.Run("a delayed preview cannot undo a newer correction", func(t *testing.T) {
 		operator := service.NewBusinessServices(manager, 123, common.RoleAdminUser, []string{"billing:read", "billing:write"}, &service.SubscriptionApprovals{})
 		input := service.SubscriptionChangeInput{Action: "reset", UserID: member, SubscriptionID: subs[0].Id}
@@ -309,6 +420,48 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 	t.Helper()
 	const preview = "preview_subscription_change"
 	const confirm = "confirm_subscription_change"
+	t.Run("conditional reset is checked again when committing", func(t *testing.T) {
+		request := func(sub model.UserSubscription) gin.H {
+			return gin.H{"action": "reset", "user_id": sub.UserId, "subscription_id": sub.Id, "only_if_depleted": true}
+		}
+		for _, i := range []int{0, 2, 3, 4} { // unused balance, due reset, expired, unlimited
+			denied(writer, preview, request(subs[i]))
+		}
+		invalid := request(subs[1])
+		invalid["action"] = "cancel"
+		denied(writer, preview, invalid)
+		sub := model.UserSubscription{UserId: member, PlanId: plan, Status: "active", AmountTotal: 100, AmountUsed: 100,
+			EndTime: common.GetTimestamp() + 5000, NextResetTime: common.GetTimestamp() + 3000}
+		require.NoError(t, model.DB.Create(&sub).Error)
+		propose := func() gin.H {
+			raw := call(writer, preview, request(sub))
+			assert.Contains(t, raw, `"only_if_depleted":true`)
+			var result gin.H
+			require.NoError(t, common.UnmarshalJsonStr(raw, &result))
+			require.Contains(t, result["summary"], "额度用光了")
+			require.Contains(t, result["summary"], "额度已恢复就不动")
+			require.NotEmpty(t, result["confirmation_id"])
+			return gin.H{"confirmed": true, "confirmation_id": result["confirmation_id"]}
+		}
+		stale := propose()
+		// Another reset and some new usage occurred during the human review.
+		require.NoError(t, model.DB.Model(&sub).Update("amount_used", 3).Error)
+		denied(writer, confirm, stale)
+		denied(writer, preview, request(sub))
+		require.NoError(t, model.DB.First(&sub, sub.Id).Error)
+		assert.EqualValues(t, 3, sub.AmountUsed)
+		require.NoError(t, model.DB.Model(&sub).Update("amount_used", 101).Error)
+		denied(writer, confirm, stale)
+		current := propose()
+		denied(other, confirm, current)
+		assert.Contains(t, call(writer, confirm, current), "已重置用量")
+		denied(writer, confirm, current)
+		denied(writer, preview, request(sub))
+		next := sub.NextResetTime
+		require.NoError(t, model.DB.First(&sub, sub.Id).Error)
+		assert.Zero(t, sub.AmountUsed)
+		assert.Equal(t, next, sub.NextResetTime)
+	})
 	prepare := func(action string, user, id int) gin.H {
 		t.Helper()
 		raw := call(writer, preview, gin.H{"action": action, "user_id": user, "plan_id": plan, "subscription_id": id})
@@ -317,14 +470,44 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 		require.NotEmpty(t, data["confirmation_id"])
 		return gin.H{"confirmed": true, "confirmation_id": data["confirmation_id"]}
 	}
-	denied(writer, preview, gin.H{"action": "reset", "user_id": member, "plan_id": plan})
+	selection := func(args gin.H, field, status string) string {
+		t.Helper()
+		raw := call(writer, preview, args)
+		assert.Contains(t, raw, `"field":"`+field+`"`)
+		assert.Contains(t, raw, status)
+		assert.NotContains(t, raw, "confirmation_id")
+		assert.NotContains(t, raw, "expires_at")
+		return raw
+	}
+	t.Run("ask only for the missing field before creating a preview", func(t *testing.T) {
+		assert.Contains(t, selection(gin.H{"action": "bind", "username": "bob"}, "plan_title", "needs_input"), "套餐")
+		assert.Contains(t, selection(gin.H{"action": "bind", "plan_title": "Monthly"}, "username", "needs_input"), "账号")
+		assert.Contains(t, selection(gin.H{"action": "switch", "username": "amy"}, "new_plan_title", "needs_input"), "换")
+		first := model.SubscriptionPlan{Title: "进阶套餐", Enabled: true, DurationUnit: "month", DurationValue: 1, PriceAmount: 10}
+		secondOption := model.SubscriptionPlan{Title: "进阶套餐", Enabled: true, DurationUnit: "year", DurationValue: 1, PriceAmount: 100}
+		require.NoError(t, model.DB.Create(&first).Error)
+		unique := call(writer, preview, gin.H{"action": "bind", "username": "bob", "plan_title": "进阶套餐"})
+		assert.Contains(t, unique, "confirmation_id")
+		require.NoError(t, model.DB.Create(&secondOption).Error)
+		conflict := selection(gin.H{"action": "bind", "username": "bob", "plan_title": "进阶套餐"}, "plan_id", "needs_selection")
+		assert.Contains(t, conflict, "1 个月")
+		assert.Contains(t, conflict, "1 年")
+		choice := call(writer, preview, gin.H{"action": "bind", "username": "bob", "plan_id": secondOption.Id})
+		assert.Contains(t, choice, "confirmation_id")
+		assert.Contains(t, choice, "1 年")
+	})
+	ambiguous := selection(gin.H{"action": "reset", "user_id": member, "plan_id": plan}, "subscription_id", "needs_selection")
+	assert.Contains(t, ambiguous, fmt.Sprintf(`"id":%d`, subs[0].Id))
+	assert.Contains(t, ambiguous, fmt.Sprintf(`"id":%d`, subs[1].Id))
 	denied(writer, preview, gin.H{"action": "reset", "user_id": second, "plan_id": plan, "subscription_id": subs[0].Id})
 	denied(writer, preview, gin.H{"action": "bind", "user_id": member, "plan_id": plan})
-	denied(writer, preview, gin.H{"action": "cancel", "username": "amy", "plan_title": "Monthly"})
-	denied(writer, preview, gin.H{"action": "bind", "username": "nobody", "plan_title": "Monthly"})
+	selection(gin.H{"action": "cancel", "username": "amy", "plan_title": "Monthly"}, "subscription_id", "needs_selection")
+	selection(gin.H{"action": "bind", "username": "nobody", "plan_title": "Monthly"}, "user_id", "not_found")
 	denied(writer, preview, gin.H{"action": "delete", "username": "bob", "plan_title": "Hidden"})
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id IN ?", []int{member, second}).Update("display_name", "same").Error)
-	denied(writer, preview, gin.H{"action": "bind", "username": "same", "plan_title": "Monthly"})
+	obsolete := prepare("reset", member, subs[0].Id)
+	selection(gin.H{"action": "bind", "username": "same", "plan_title": "Monthly"}, "user_id", "needs_selection")
+	denied(writer, confirm, obsolete)
 	mismatch := prepare("reset", member, subs[0].Id)
 	mismatch["change"] = gin.H{"subscription_id": subs[1].Id}
 	denied(writer, confirm, mismatch)
@@ -389,7 +572,7 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 	// Bob still has a valid subscription to a plan that is no longer sold.
 	// A destination alone must not silently replace either of his two plans.
 	switchToPlus := gin.H{"action": "switch", "username": "bob", "plan_title": "Plus月卡"}
-	denied(writer, preview, switchToPlus)
+	selection(switchToPlus, "subscription_id", "needs_selection")
 	assert.Contains(t, call(writer, confirm, named("cancel", "Hidden", "")), "已作废")
 	var simplified gin.H
 	require.NoError(t, common.UnmarshalJsonStr(call(writer, preview, switchToPlus), &simplified))
@@ -404,11 +587,11 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 	require.NoError(t, model.DB.Where("user_id = ? AND plan_id = ? AND status = ?", second, replacement.Id, "active").First(&current).Error)
 	assert.EqualValues(t, 7000, current.AmountTotal)
 	assert.Zero(t, current.AmountUsed)
-	denied(writer, preview, gin.H{"action": "cancel", "username": "bob", "plan_title": "Plus"})
+	selection(gin.H{"action": "cancel", "username": "bob", "plan_title": "Plus"}, "plan_id", "not_found")
 	assert.Contains(t, call(writer, confirm, named("cancel", "Plus 月卡", "")), "已作废")
 	collision := model.SubscriptionPlan{Title: "Plus月卡", Enabled: true, TotalAmount: 3200}
 	require.NoError(t, model.DB.Create(&collision).Error)
-	denied(writer, preview, gin.H{"action": "bind", "username": "bob", "plan_title": "Plus 月卡"})
+	selection(gin.H{"action": "bind", "username": "bob", "plan_title": "Plus 月卡"}, "plan_id", "needs_selection")
 	require.NoError(t, model.DB.First(&current, current.Id).Error)
 	assert.Equal(t, "cancelled", current.Status)
 	assert.Contains(t, call(writer, confirm, named("bind", "Monthly", "")), "已开通")

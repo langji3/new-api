@@ -84,30 +84,34 @@ func newMCPServer(p service.InsightPermissions) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "new-api", Version: common.Version},
 		&mcp.ServerOptions{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if p.Wallet || p.Billing {
-		description := "Compare available plans by price, duration, quota and reset cycle. Zero total_amount means unlimited."
+		description := "比较在售套餐的价格、期限、额度和重置周期。总额度为零表示不限量。"
 		if p.Billing {
-			description = "Compare all plans including disabled ones by price, duration, quota and reset cycle. Zero total_amount means unlimited."
+			description += " 仅公开在售项用 public_only，管理员不指定时含已下架项。"
 		}
 		addBusinessTool(s, "compare_plans", description, true, service.BusinessServices.ComparePlans)
 	}
 	if p.Wallet {
 		addBusinessTool(s, "check_my_allowance", "How much can I still use? Check my wallet, billing preference, plan balances, resets and expirations. Do not add the wallet and plans. Quota units, Unix seconds.", true, service.BusinessServices.CheckMyAllowance)
 	}
-	if p.Usage {
-		addBusinessTool(s, "analyze_my_spending", "Where did my quota go? My consumption, tokens, top models and recent calls for today or a specified interval. Beijing time, end exclusive.", true, service.BusinessServices.AnalyzeMySpending)
+	if p.Usage || p.SiteUsage {
+		description := "查看本人指定时段用量、请求数、输入输出、主要模型和最近调用。北京时间，结束时间不含在内。"
+		if p.SiteUsage {
+			description = "按站内账号名查某人指定时段的消耗、请求数和输入输出。最近一个月用 last_month_rolling，上个月用 last_month。公开摘要只用完整账号名，管理分析可选显示名或编号。"
+		}
+		addBusinessTool(s, "analyze_usage", description, true, service.BusinessServices.AnalyzeUsage)
 	}
 	if p.Models {
-		addBusinessTool(s, "discover_models", "Find currently supported models for my authorized groups, by model name or family. Does not check a particular API key or upstream health.", true, service.BusinessServices.DiscoverModels)
+		addBusinessTool(s, "discover_models", "查询可用模型目录，支持按模型名称或系列筛选。目录不代表具体密钥可用或上游健康。", true, service.BusinessServices.DiscoverModels)
 	}
 	if p.Billing {
-		addBusinessTool(s, "diagnose_user_subscription", "Admin only. Investigate a user's active and past subscriptions, usage, reset dates and overlaps. Select the exact subscription ID before a change.", true, service.BusinessServices.DiagnoseUserSubscription)
+		addBusinessTool(s, "diagnose_user_subscription", "按站内账号、显示名或用户 ID 查套餐、用量、重置和到期时间。重名或未找到时只返回 selection，不返回其他人的订阅。", true, service.BusinessServices.DiagnoseUserSubscription)
 	}
 	if p.Manage {
-		addBusinessTool(s, "preview_subscription_change", "管理员办理套餐的第一步。明确要求开通 bind、续期 renew、换套餐 switch、清零 reset、作废 cancel 时直接调用预览。只有明确要求永久删除才用 delete。人名或昵称填 username，套餐名称填 plan_title，换套餐时再填 new_plan_title。给了名称就不需要 ID，不要先查订阅或询问编号。例：给小李的月卡续期 → action=renew, username=小李, plan_title=月卡。只有预览提示不唯一时才需要编号。", true, service.BusinessServices.PreviewSubscriptionChange)
+		addBusinessTool(s, "preview_subscription_change", "按账号和套餐名或编号预览变更。仅在用尽时重置须传 action=reset 和 only_if_depleted=true，预览和确认时均会复核。对象不明确时只返回 selection。唯一时返回影响和两分钟内有效的确认凭据，预览不会执行变更。永久删除必须明确指定订阅编号。", true, service.BusinessServices.PreviewSubscriptionChange)
 		addBusinessTool(s, "confirm_subscription_change", "Admin only. Apply exactly the preview approved by the operator within two minutes. Never infer approval or retry automatically.", false, service.BusinessServices.ConfirmSubscriptionChange)
 	}
 	if p.SiteUsage {
-		addBusinessTool(s, "settle_channel_usage", "Admin only. Allocate a specified channel's consumption by user and quota share for a Beijing-time interval. Optionally select member IDs. Report only, no transfers.", true, service.BusinessServices.SettleChannelUsage)
+		addBusinessTool(s, "settle_channel_usage", "按渠道名称或编号统计北京时间区间的消耗、成员占比和未归入指定成员的余量。名称不唯一时返回 selection。只出报表，不转账。", true, service.BusinessServices.SettleChannelUsage)
 		addBusinessTool(s, "review_site_activity", "Admin only. Review site-wide usage, highest-spending models and channels, compare to the preceding equal interval, and check current request and token rates.", true, service.BusinessServices.ReviewSiteActivity)
 	}
 	return s

@@ -86,12 +86,15 @@ type ModelSpend struct {
 	Requests  int64   `json:"requests"`
 	Spent     int64   `json:"spent_quota"`
 }
+type UsageTotals struct {
+	Quota            int64 `json:"total_quota"`
+	Requests         int64 `json:"total_requests"`
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+}
 type ConsumptionSummary struct {
-	Quota            int64        `json:"total_quota"`
-	Requests         int64        `json:"total_requests"`
-	PromptTokens     int64        `json:"prompt_tokens"`
-	CompletionTokens int64        `json:"completion_tokens"`
-	Top              []ModelSpend `json:"top_models"`
+	UsageTotals
+	Top []ModelSpend `json:"top_models"`
 }
 
 // Exactly one scope is required. All reports use the same half-open interval.
@@ -113,6 +116,14 @@ func (f ConsumptionFilter) logs(ctx context.Context) *gorm.DB {
 	default:
 		return q.Where("1 = 0")
 	}
+}
+
+// Public summaries never load individual requests or private model names.
+func (f ConsumptionFilter) UsageTotals(ctx context.Context) (UsageTotals, error) {
+	var v UsageTotals
+	err := f.logs(ctx).Select("COALESCE(SUM(quota),0), COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0)").
+		Row().Scan(&v.Quota, &v.Requests, &v.PromptTokens, &v.CompletionTokens)
+	return v, err
 }
 
 // Stream per-model totals while retaining only the highest spenders.
