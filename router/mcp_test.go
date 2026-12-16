@@ -30,6 +30,7 @@ func setupMCPTestDB(t *testing.T) {
 		return
 	}
 	require.True(t, strings.Contains(dsn, "/xiaolan_mcp_test_") && strings.Contains(dsn, "127.0.0.1:"), "use a disposable local MCP test database")
+	require.False(t, strings.HasPrefix(dsn, "local"), "the local prefix selects SQLite even in a MySQL DSN")
 	t.Setenv("SQL_DSN", dsn)
 	t.Setenv("LOG_SQL_DSN", "")
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
@@ -360,6 +361,51 @@ func TestMCPScenarios(t *testing.T) {
 	assert.NotContains(t, post(admin, "tools/list", gin.H{}, nil).Body.String(), "confirm_subscription_change")
 	assert.Contains(t, post(writer, "tools/list", gin.H{}, nil).Body.String(), "confirm_subscription_change")
 	assert.Contains(t, post(writer, "tools/list", gin.H{}, nil).Body.String(), "only_if_depleted")
+	t.Run("preview failures carry only verified business reasons", func(t *testing.T) {
+		const tool = "preview_subscription_change"
+		const key = "langji3.top/preview-reason"
+		rejected := post(admin, "tools/call", gin.H{"name": tool, "arguments": gin.H{"action": "reset", "username": "eve"}}, nil)
+		assert.NotContains(t, rejected.Body.String(), key)
+		assert.NotContains(t, rejected.Body.String(), "confirmation_id")
+		numeric := createUser("900001123", common.RoleCommonUser, 100)
+		require.NoError(t, model.DB.Create(&model.Log{UserId: numeric, CreatedAt: now - 1, Type: model.LogTypeConsume, Quota: 19}).Error)
+		usage := call(admin, "analyze_usage", gin.H{"username": "900001123", "public_only": true, "period": "last_month_rolling"})
+		assert.Contains(t, usage, `"total_requests":1`)
+		missingID := call(writer, tool, gin.H{"action": "reset", "user_id": 900001123})
+		assert.Contains(t, missingID, "not_found")
+		assert.NotContains(t, missingID, "confirmation_id")
+		for _, tc := range []struct {
+			args gin.H
+			want string
+		}{
+			{gin.H{"action": "reset", "username": "900001123"}, "no_matching_active_subscription"},
+			{gin.H{"action": "reset", "user_id": member, "subscription_id": subs[3].Id}, "no_matching_active_subscription"},
+			{gin.H{"action": "bind", "user_id": member, "plan_id": plan.Id}, "plan_already_active"},
+			{gin.H{"action": "reset", "subscription_id": subs[0].Id, "user_id": member, "only_if_depleted": true}, "depletion_condition_unmet"},
+			{gin.H{"action": "reset", "subscription_id": subs[2].Id, "user_id": member, "only_if_depleted": true}, "depletion_condition_unmet"},
+			{gin.H{"action": "reset", "user_id": -1}, ""},
+			{gin.H{"action": "delete", "user_id": member, "subscription_id": 999999}, ""},
+		} {
+			res := post(writer, "tools/call", gin.H{"name": tool, "arguments": tc.args}, nil)
+			require.Equal(t, http.StatusOK, res.Code)
+			var body struct {
+				Result struct {
+					IsError bool           `json:"isError"`
+					Meta    map[string]any `json:"_meta"`
+				} `json:"result"`
+			}
+			require.NoError(t, common.Unmarshal(res.Body.Bytes(), &body))
+			require.True(t, body.Result.IsError)
+			if tc.want != "" {
+				assert.Equal(t, map[string]any{key: tc.want}, body.Result.Meta)
+			} else {
+				assert.NotContains(t, body.Result.Meta, key)
+			}
+			assert.NotContains(t, res.Body.String(), "structuredContent")
+			assert.NotContains(t, res.Body.String(), "confirmation_id")
+			assert.NotContains(t, res.Body.String(), "900001123")
+		}
+	})
 	t.Run("a delayed preview cannot undo a newer correction", func(t *testing.T) {
 		operator := service.NewBusinessServices(manager, 123, common.RoleAdminUser, []string{"billing:read", "billing:write"}, &service.SubscriptionApprovals{})
 		input := service.SubscriptionChangeInput{Action: "reset", UserID: member, SubscriptionID: subs[0].Id}
@@ -438,8 +484,8 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 			assert.Contains(t, raw, `"only_if_depleted":true`)
 			var result gin.H
 			require.NoError(t, common.UnmarshalJsonStr(raw, &result))
-			require.Contains(t, result["summary"], "额度用光了")
-			require.Contains(t, result["summary"], "额度已恢复就不动")
+			require.NotContains(t, result, "summary")
+			require.Contains(t, raw, `"条件":"当前额度已用尽，执行时若额度已恢复则不重置"`)
 			require.NotEmpty(t, result["confirmation_id"])
 			return gin.H{"confirmed": true, "confirmation_id": result["confirmation_id"]}
 		}
@@ -454,7 +500,7 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 		denied(writer, confirm, stale)
 		current := propose()
 		denied(other, confirm, current)
-		assert.Contains(t, call(writer, confirm, current), "已重置用量")
+		assert.Contains(t, call(writer, confirm, current), `"action":"reset"`)
 		denied(writer, confirm, current)
 		denied(writer, preview, request(sub))
 		next := sub.NextResetTime
@@ -488,6 +534,18 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 		require.NoError(t, model.DB.Create(&first).Error)
 		unique := call(writer, preview, gin.H{"action": "bind", "username": "bob", "plan_title": "进阶套餐"})
 		assert.Contains(t, unique, "confirmation_id")
+		assert.NotContains(t, unique, `"summary"`)
+		var shown struct {
+			Presentation struct {
+				Action string            `json:"action"`
+				Fields map[string]string `json:"fields"`
+			} `json:"presentation"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(unique, &shown))
+		assert.Equal(t, "bind", shown.Presentation.Action)
+		assert.Equal(t, map[string]string{
+			"账号": fmt.Sprintf("bob（#%d）", second), "套餐": "「进阶套餐」", "时长": "1 个月", "影响": "不扣余额",
+		}, shown.Presentation.Fields)
 		require.NoError(t, model.DB.Create(&secondOption).Error)
 		conflict := selection(gin.H{"action": "bind", "username": "bob", "plan_title": "进阶套餐"}, "plan_id", "needs_selection")
 		assert.Contains(t, conflict, "1 个月")
@@ -532,7 +590,22 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 	require.NoError(t, model.DB.First(&untouched, subs[1].Id).Error)
 	assert.EqualValues(t, 1000, untouched.AmountUsed)
 	bind := prepare("bind", second, 0)
-	assert.Contains(t, call(writer, confirm, bind), `"action":"bind"`)
+	receipt := call(writer, confirm, bind)
+	assert.NotContains(t, receipt, `"summary"`)
+	assert.Contains(t, receipt, `"action":"bind"`)
+	var done struct {
+		Presentation struct {
+			Action string            `json:"action"`
+			Fields map[string]string `json:"fields"`
+		} `json:"presentation"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(receipt, &done))
+	assert.Equal(t, "bind", done.Presentation.Action)
+	assert.Equal(t, fmt.Sprintf("bob（#%d）", second), done.Presentation.Fields["账号"])
+	assert.Contains(t, done.Presentation.Fields["套餐"], "Monthly")
+	assert.Contains(t, done.Presentation.Fields["到期时间"], "北京时间")
+	assert.NotContains(t, done.Presentation.Fields, "影响")
+	assert.NotContains(t, receipt, "confirmation_id")
 	denied(writer, confirm, bind)
 	var created model.UserSubscription
 	require.NoError(t, model.DB.Where("user_id = ? AND plan_id = ?", second, plan).First(&created).Error)
@@ -542,8 +615,9 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 		raw := call(writer, preview, gin.H{"action": action, "username": "bob", "plan_title": title, "new_plan_title": newTitle})
 		var data gin.H
 		require.NoError(t, common.UnmarshalJsonStr(raw, &data))
-		assert.Contains(t, data["summary"], "bob")
-		assert.Contains(t, data["summary"], title)
+		require.Contains(t, data, "presentation")
+		assert.Contains(t, raw, "bob")
+		assert.Contains(t, raw, title)
 		return gin.H{"confirmation_id": data["confirmation_id"], "confirmed": true}
 	}
 	oldEnd := created.EndTime
@@ -555,7 +629,7 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 	require.NoError(t, model.DB.Model(&created).Updates(map[string]any{"amount_used": 44, "next_reset_time": oldEnd - 1}).Error)
 	renew := named("renew", "Monthly", "")
 	denied(other, confirm, renew)
-	assert.Contains(t, call(writer, confirm, renew), "已续期")
+	assert.Contains(t, call(writer, confirm, renew), `"action":"renew"`)
 	denied(writer, confirm, renew)
 	require.NoError(t, model.DB.First(&created, created.Id).Error)
 	assert.Equal(t, time.Unix(oldEnd, 0).AddDate(0, 1, 0).Unix(), created.EndTime)
@@ -573,13 +647,15 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 	// A destination alone must not silently replace either of his two plans.
 	switchToPlus := gin.H{"action": "switch", "username": "bob", "plan_title": "Plus月卡"}
 	selection(switchToPlus, "subscription_id", "needs_selection")
-	assert.Contains(t, call(writer, confirm, named("cancel", "Hidden", "")), "已作废")
+	assert.Contains(t, call(writer, confirm, named("cancel", "Hidden", "")), `"action":"cancel"`)
 	var simplified gin.H
 	require.NoError(t, common.UnmarshalJsonStr(call(writer, preview, switchToPlus), &simplified))
-	assert.Contains(t, simplified["summary"], "Monthly")
-	assert.Contains(t, simplified["summary"], "Plus 月卡")
+	details, err := common.Marshal(simplified["presentation"])
+	require.NoError(t, err)
+	assert.Contains(t, string(details), "Monthly")
+	assert.Contains(t, string(details), "Plus 月卡")
 	swap := gin.H{"confirmation_id": simplified["confirmation_id"], "confirmed": true}
-	assert.Contains(t, call(writer, confirm, swap), "已更换")
+	assert.Contains(t, call(writer, confirm, swap), `"action":"switch"`)
 	denied(writer, confirm, swap)
 	require.NoError(t, model.DB.First(&created, created.Id).Error)
 	assert.Equal(t, "cancelled", created.Status)
@@ -588,13 +664,13 @@ func testSubscriptionChanges(t *testing.T, member, second, plan int, subs []mode
 	assert.EqualValues(t, 7000, current.AmountTotal)
 	assert.Zero(t, current.AmountUsed)
 	selection(gin.H{"action": "cancel", "username": "bob", "plan_title": "Plus"}, "plan_id", "not_found")
-	assert.Contains(t, call(writer, confirm, named("cancel", "Plus 月卡", "")), "已作废")
+	assert.Contains(t, call(writer, confirm, named("cancel", "Plus 月卡", "")), `"action":"cancel"`)
 	collision := model.SubscriptionPlan{Title: "Plus月卡", Enabled: true, TotalAmount: 3200}
 	require.NoError(t, model.DB.Create(&collision).Error)
 	selection(gin.H{"action": "bind", "username": "bob", "plan_title": "Plus 月卡"}, "plan_id", "needs_selection")
 	require.NoError(t, model.DB.First(&current, current.Id).Error)
 	assert.Equal(t, "cancelled", current.Status)
-	assert.Contains(t, call(writer, confirm, named("bind", "Monthly", "")), "已开通")
+	assert.Contains(t, call(writer, confirm, named("bind", "Monthly", "")), `"action":"bind"`)
 	call(writer, confirm, prepare("delete", second, created.Id))
 	var count int64
 	require.NoError(t, model.DB.Model(&model.UserSubscription{}).Where("id = ?", created.Id).Count(&count).Error)

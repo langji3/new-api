@@ -220,7 +220,6 @@ func PreviewSubscriptionAction(ctx context.Context, action SubscriptionAction) (
 }
 
 type SubscriptionChangeResult struct {
-	Summary                string `json:"summary"`
 	PreviousSubscriptionID int    `json:"previous_subscription_id,omitempty"`
 	EndTime                int64  `json:"end_time,omitempty"`
 	SubscriptionID         int    `json:"subscription_id"`

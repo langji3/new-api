@@ -76,6 +76,14 @@ func addBusinessTool[In, Out any](s *mcp.Server, name, description string, readO
 			return nil, empty, errors.New("Missing authenticated caller.")
 		}
 		out, err := run(caller, ctx, in)
+		var refusal *service.PreviewRefusal
+		if errors.As(err, &refusal) {
+			// Refusals remain MCP failures. Only a known reason code belongs
+			// in metadata, never request details or a confirmation.
+			result := &mcp.CallToolResult{Meta: mcp.Meta{"langji3.top/preview-reason": refusal.Code}}
+			result.SetError(refusal)
+			return result, out, nil
+		}
 		return nil, out, err
 	})
 }
@@ -107,7 +115,7 @@ func newMCPServer(p service.InsightPermissions) *mcp.Server {
 		addBusinessTool(s, "diagnose_user_subscription", "按站内账号、显示名或用户 ID 查套餐、用量、重置和到期时间。重名或未找到时只返回 selection，不返回其他人的订阅。", true, service.BusinessServices.DiagnoseUserSubscription)
 	}
 	if p.Manage {
-		addBusinessTool(s, "preview_subscription_change", "按账号和套餐名或编号预览变更。仅在用尽时重置须传 action=reset 和 only_if_depleted=true，预览和确认时均会复核。对象不明确时只返回 selection。唯一时返回影响和两分钟内有效的确认凭据，预览不会执行变更。永久删除必须明确指定订阅编号。", true, service.BusinessServices.PreviewSubscriptionChange)
+		addBusinessTool(s, "preview_subscription_change", "按站内账号名或编号预览套餐变更。纯数字账号名也用 username。仅在用尽时重置须传 action=reset 和 only_if_depleted=true，预览和确认时均会复核。对象不明确时返回 selection。成功时返回 presentation 和两分钟内有效的确认凭据，预览不会执行变更。永久删除必须明确指定订阅编号。", true, service.BusinessServices.PreviewSubscriptionChange)
 		addBusinessTool(s, "confirm_subscription_change", "Admin only. Apply exactly the preview approved by the operator within two minutes. Never infer approval or retry automatically.", false, service.BusinessServices.ConfirmSubscriptionChange)
 	}
 	if p.SiteUsage {

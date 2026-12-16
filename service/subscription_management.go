@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -26,12 +27,12 @@ type subscriptionApproval struct {
 	target      model.SubscriptionAction
 	fingerprint [32]byte
 	expires     time.Time
-	label       string
+	fields      map[string]string
 }
 type SubscriptionChangeInput struct {
 	Action           string `json:"action" jsonschema:"bind (add), cancel (invalidate, keep history), renew (one more term), switch (replace now), reset, or delete (permanent, only if explicitly requested)"`
-	UserID           int    `json:"user_id,omitempty" jsonschema:"Target user ID or provide username"`
-	Username         string `json:"username,omitempty" jsonschema:"Exact account or display name, if unique"`
+	UserID           int    `json:"user_id,omitempty" jsonschema:"Only an explicitly supplied internal user ID. Do not infer from a numeric username."`
+	Username         string `json:"username,omitempty" jsonschema:"Exact account or display name. Preserve all digits and leading zeros as a string, even for numeric account names."`
 	PlanID           int    `json:"plan_id,omitempty" jsonschema:"Plan to add or change. On switch, a single plan without new_plan_id or new_plan_title means the destination."`
 	PlanTitle        string `json:"plan_title,omitempty" jsonschema:"Exact title instead of plan_id. On switch, give either the destination alone or the current title with new_plan_title."`
 	SubscriptionID   int    `json:"subscription_id,omitempty" jsonschema:"Only required for ambiguity or permanent deletion"`
@@ -40,8 +41,30 @@ type SubscriptionChangeInput struct {
 	AdvanceResetTime bool   `json:"advance_reset_time,omitempty" jsonschema:"Only for reset, true only if asked to recompute the schedule"`
 	OnlyIfDepleted   bool   `json:"only_if_depleted,omitempty" jsonschema:"For conditional reset set true. Requires exhausted finite quota and no scheduled reset due at both preview and confirmation."`
 }
+
+// PreviewRefusal is a known business outcome with no approval. Clients may
+// use its code without inspecting error text or inferring an account status.
+type PreviewRefusal struct {
+	Code    string
+	message string
+}
+
+func (r *PreviewRefusal) Error() string { return r.message }
+
+// Presentation carries only the facts the operator should see. No credential,
+// raw model, narration, or suggested response is part of these fields.
+type SubscriptionPresentation struct {
+	Action string            `json:"action"`
+	Fields map[string]string `json:"fields"`
+}
+
+type SubscriptionReceipt struct {
+	model.SubscriptionChangeResult
+	Presentation SubscriptionPresentation `json:"presentation"`
+}
+
 type SubscriptionPreview struct {
-	Summary        string                    `json:"summary"`
+	Presentation   *SubscriptionPresentation `json:"presentation,omitempty"`
 	Selection      *model.TargetSelection    `json:"selection,omitempty"`
 	Change         *model.SubscriptionAction `json:"change,omitempty"`
 	User           string                    `json:"username,omitempty"`
@@ -102,7 +125,7 @@ func (a SubscriptionManagementService) PreviewSubscriptionChange(ctx context.Con
 		delete(a.changes.pending, a.tokenID)
 		var selection *model.TargetSelection
 		if errors.As(err, &selection) {
-			return SubscriptionPreview{Summary: selection.Prompt, Selection: selection}, nil
+			return SubscriptionPreview{Selection: selection}, nil
 		}
 		return SubscriptionPreview{}, err
 	}
@@ -174,6 +197,11 @@ func prepareSubscriptionChange(ctx context.Context, input SubscriptionChangeInpu
 		case model.ErrSelectPlan:
 			return preview, errors.New("无法唯一确定套餐，请指定套餐 ID。")
 		case model.ErrSubscriptionTarget:
+			// At this stage the account was resolved and the active subscription
+			// filter matched no rows. Later validation failures are less specific.
+			if in.Action != "delete" {
+				return preview, &PreviewRefusal{Code: "no_matching_active_subscription", message: "该账号没有符合本次条件的有效订阅。"}
+			}
 			return preview, errors.New("该用户没有符合条件的订阅。")
 		default:
 			return preview, errInsightQuery
@@ -182,10 +210,10 @@ func prepareSubscriptionChange(ctx context.Context, input SubscriptionChangeInpu
 	state, err := model.PreviewSubscriptionAction(ctx, in)
 	if err != nil {
 		if errors.Is(err, model.ErrNotDepleted) {
-			return preview, errors.New("额度未用尽或已到自动重置时间，没有生成重置预览。")
+			return preview, &PreviewRefusal{Code: "depletion_condition_unmet", message: "暂未满足用尽后重置的条件。"}
 		}
 		if errors.Is(err, model.ErrDuplicateSubscription) {
-			return preview, errors.New("这个账号已有同款有效套餐。如需延长时间，请选择续期。")
+			return preview, &PreviewRefusal{Code: "plan_already_active", message: "这个账号已有同款有效套餐。如需延长时间，请选择续期。"}
 		}
 		if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, model.ErrSubscriptionTarget) {
 			return preview, model.ErrSubscriptionTarget
@@ -202,35 +230,25 @@ func prepareSubscriptionChange(ctx context.Context, input SubscriptionChangeInpu
 	if username != "" && username != state.Username {
 		who = fmt.Sprintf("%s（%s，#%d）", username, state.Username, in.UserID)
 	}
-	plan := "「" + state.Plan.Title + "」"
+	fields := map[string]string{"账号": who, "套餐": "「" + state.Plan.Title + "」"}
 	if term := state.Plan.DurationLabel(); term != "" && (in.Action == "bind" || in.Action == "renew") {
-		plan += "（" + term + "）"
+		fields["时长"] = term
 	}
 	if input.PlanID != 0 {
-		plan += fmt.Sprintf("（套餐 #%d）", in.PlanID)
+		fields["套餐"] += fmt.Sprintf("（套餐 #%d）", in.PlanID)
 	}
 	if in.SubscriptionID != 0 {
-		plan += fmt.Sprintf("（订阅 #%d）", in.SubscriptionID)
-	}
-	label := who + "的" + plan
-	verb := map[string]string{"renew": "续期", "reset": "清零用量", "cancel": "作废", "delete": "永久删除"}
-	description := verb[in.Action] + label
-	if in.Action == "bind" {
-		description = "给" + who + "开通" + plan
-	}
-	if in.Action == "reset" {
-		description = "清零" + label + "的用量"
+		fields["套餐"] += fmt.Sprintf("（订阅 #%d）", in.SubscriptionID)
 	}
 	if state.NewPlan != nil {
 		dest := "「" + state.NewPlan.Title + "」"
 		if term := state.NewPlan.DurationLabel(); term != "" {
-			dest += "（" + term + "）"
+			fields["时长"] = term
 		}
 		if input.NewPlanID != 0 {
 			dest += fmt.Sprintf("（套餐 #%d）", in.NewPlanID)
 		}
-		description = "把" + label + "换成" + dest
-		label += " → " + dest
+		fields["新套餐"] = dest
 		preview.UpgradeGroup = state.NewPlan.UpgradeGroup
 	}
 	if in.Action == "bind" {
@@ -245,16 +263,18 @@ func prepareSubscriptionChange(ctx context.Context, input SubscriptionChangeInpu
 	if (in.Action == "cancel" || in.Action == "switch" || in.Action == "delete") && (state.Subscription.UpgradeGroup != "" || state.Subscription.DowngradeGroup != "") {
 		preview.Impact += "，原分组权益可能回退"
 	}
-	preview.Summary = description + "，" + preview.Impact + "。"
+	// Snapshot the resolved target before adding preview-only qualifications.
+	approval.fields, approval.target, approval.fingerprint = maps.Clone(fields), in, hash
+	fields["影响"] = preview.Impact
 	if in.OnlyIfDepleted {
-		preview.Summary = label + "的额度用光了，帮他清零吗？" + preview.Impact + "，执行时额度已恢复就不动。"
+		fields["条件"] = "当前额度已用尽，执行时若额度已恢复则不重置"
 	}
-	approval.label, approval.target, approval.fingerprint = label, in, hash
+	preview.Presentation = &SubscriptionPresentation{Action: in.Action, Fields: fields}
 	return preview, nil
 }
 
-func (a SubscriptionManagementService) ConfirmSubscriptionChange(ctx context.Context, in ConfirmSubscriptionInput) (model.SubscriptionChangeResult, error) {
-	var empty model.SubscriptionChangeResult
+func (a SubscriptionManagementService) ConfirmSubscriptionChange(ctx context.Context, in ConfirmSubscriptionInput) (SubscriptionReceipt, error) {
+	var empty SubscriptionReceipt
 	if !a.grants.Manage {
 		return empty, errInsightDenied
 	}
@@ -289,15 +309,14 @@ func (a SubscriptionManagementService) ConfirmSubscriptionChange(ctx context.Con
 		params["previous_subscription_id"] = result.PreviousSubscriptionID
 		params["previous_plan_id"] = approval.target.PlanID
 	}
-	verb := map[string]string{"bind": "已开通", "switch": "已更换", "renew": "已续期", "reset": "已重置用量", "cancel": "已作废", "delete": "已永久删除"}
-	result.Summary = approval.label + "，" + verb[result.Action] + "。"
+	fields := approval.fields
 	if result.EndTime > 0 {
-		result.Summary += "到期时间 " + time.Unix(result.EndTime, 0).In(reportLocation).Format(time.DateTime) + "（北京时间）。"
+		fields["到期时间"] = time.Unix(result.EndTime, 0).In(reportLocation).Format(time.DateTime) + "（北京时间）"
 	}
 	model.RecordOperationAuditLog(a.userID, a.role, common.LogText("Subscription updated"), "", action, params, operator, nil)
 	if result.Action == "reset" {
 		model.RecordOperationAuditLog(result.UserID, a.role, common.LogText("Subscription quota reset"), "", "subscription.user_quota_reset",
 			map[string]any{"plan_id": result.PlanID, "subscription_id": result.SubscriptionID}, operator, nil)
 	}
-	return result, nil
+	return SubscriptionReceipt{SubscriptionChangeResult: result, Presentation: SubscriptionPresentation{Action: result.Action, Fields: fields}}, nil
 }
